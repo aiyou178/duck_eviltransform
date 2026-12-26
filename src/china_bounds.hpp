@@ -327,9 +327,9 @@ inline constexpr Span OVERFLOW_SPANS[] = {
 };
 
 // Check the packed (start << 3 | count) offsets at compile time.
+static_assert(sizeof(BAND_SPANS) / sizeof(BAND_SPANS[0]) == 568);
+static_assert(sizeof(OVERFLOW_META) / sizeof(OVERFLOW_META[0]) == 568);
 constexpr bool ValidBands() {
-    if (sizeof(BAND_SPANS) / sizeof(BAND_SPANS[0]) != 568 ||
-        sizeof(OVERFLOW_META) / sizeof(OVERFLOW_META[0]) != 568) return false;
     for (auto meta : OVERFLOW_META) {
         if ((meta >> 3U) + (meta & 7U) > sizeof(OVERFLOW_SPANS) / sizeof(Span)) return false;
     }
