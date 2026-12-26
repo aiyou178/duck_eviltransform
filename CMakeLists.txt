@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(duck_eviltransform VERSION 0.1 LANGUAGES CXX)
+project(duck_eviltransform VERSION 0.2.0 LANGUAGES CXX)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(DUCKDB_PLATFORM "" CACHE STRING "DuckDB platform from PRAGMA platform")

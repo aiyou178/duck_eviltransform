@@ -2,7 +2,7 @@
 
 [中文文档](README.zh-CN.md)
 
-Initial release: **0.1**. [Build and test](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml).
+Release **0.2.0**. [Build and test](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml).
 
 DuckDB extension ported from [aiyou178/pg_eviltransform](https://github.com/aiyou178/pg_eviltransform),
 source version `0.1.0`, commit `3fbab27c554f027b8eac462bc392169f1928802e`.
