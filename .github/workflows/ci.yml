@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14, windows-2022]
+        os: [ubuntu-24.04, macos-15, windows-2022]
         duckdb: [v1.4.0, v2.0.0]
     runs-on: ${{ matrix.os }}
     defaults:
@@ -36,8 +36,9 @@ jobs:
           cli=.deps/duckdb/duckdb
           if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
           platform=$("$cli" -csv -noheader :memory: 'PRAGMA platform;' | tr -d '\r')
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM="$platform"
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM="$platform" -DEVILTRANSFORM_BUILD_TESTS=ON
           cmake --build build/release --config Release --parallel
+          ctest --test-dir build/release -C Release --output-on-failure
       - name: Integration tests
         run: |
           cli=.deps/duckdb/duckdb

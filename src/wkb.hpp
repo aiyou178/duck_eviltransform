@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -11,24 +12,76 @@
 namespace eviltransform {
 namespace detail {
 
+inline constexpr bool HostLittleEndian() {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return false;
+#else
+    return true;
+#endif
+}
+
+EVILTRANSFORM_FORCE_INLINE std::uint32_t ByteSwap32(std::uint32_t v) {
+#if defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#else
+    return ((v & 0x000000FFU) << 24) | ((v & 0x0000FF00U) << 8) |
+           ((v & 0x00FF0000U) >> 8) | ((v & 0xFF000000U) >> 24);
+#endif
+}
+
+EVILTRANSFORM_FORCE_INLINE std::uint64_t ByteSwap64(std::uint64_t v) {
+#if defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(v);
+#else
+    return ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+           ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8) |
+           ((v & 0x000000FF00000000ULL) >> 8) | ((v & 0x0000FF0000000000ULL) >> 24) |
+           ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+#endif
+}
+
+template <bool Little>
+EVILTRANSFORM_FORCE_INLINE double LoadDouble(const char *p) {
+    std::uint64_t bits;
+    static_assert(sizeof(double) == sizeof(bits), "WKB requires 64-bit doubles");
+    std::memcpy(&bits, p, sizeof(bits));
+    if constexpr (Little != HostLittleEndian()) bits = ByteSwap64(bits);
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+template <bool Little>
+EVILTRANSFORM_FORCE_INLINE void StoreDouble(char *p, double value) {
+    std::uint64_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if constexpr (Little != HostLittleEndian()) bits = ByteSwap64(bits);
+    std::memcpy(p, &bits, sizeof(bits));
+}
+
 class WKBTransformer {
 public:
-    WKBTransformer(const char *data, std::size_t size, Crs from, Crs to) : from(from), to(to) {
+    WKBTransformer(char *data, std::size_t size, Crs from, Crs to) : output(data), size(size), from(from), to(to) {
         if (!IsValidCrs(from) || !IsValidCrs(to)) {
             throw std::invalid_argument("Unsupported coordinate reference system");
         }
         if (data == nullptr || size < 5) {
             Fail("Truncated WKB geometry header");
         }
-        output.assign(data, size);
+        if (from != to) {
+            kind = MakeTransformKind(from, to);
+        }
     }
 
-    std::string Run() {
+    void Run() {
         Geometry(1, 0, 0);
-        if (position != output.size()) {
+        if (position != size) {
             Fail("Unexpected trailing bytes after WKB geometry");
         }
-        return std::move(output);
     }
 
 private:
@@ -39,17 +92,19 @@ private:
         bool has_srid;
     };
 
-    std::string output;
+    char *output;
+    std::size_t size;
     std::size_t position = 0;
     Crs from;
     Crs to;
+    TransformKind kind = TransformKind::Wgs2Gcj;
 
     [[noreturn]] static void Fail(const char *message) {
         throw std::invalid_argument(message);
     }
 
     void Require(std::size_t count) const {
-        if (count > output.size() - position) {
+        if (count > size - position) {
             Fail("Truncated WKB geometry payload");
         }
     }
@@ -61,43 +116,16 @@ private:
 
     std::uint32_t ReadUInt32(bool little_endian) {
         Require(4);
-        std::uint32_t value = 0;
-        for (unsigned i = 0; i < 4; ++i) {
-            const auto byte = static_cast<std::uint8_t>(output[position + i]);
-            const unsigned shift = little_endian ? i * 8 : (3 - i) * 8;
-            value |= static_cast<std::uint32_t>(byte) << shift;
-        }
+        std::uint32_t value;
+        std::memcpy(&value, output + position, sizeof(value));
+        if (little_endian != HostLittleEndian()) value = ByteSwap32(value);
         position += 4;
         return value;
     }
 
     void WriteUInt32(std::size_t offset, std::uint32_t value, bool little_endian) {
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned shift = little_endian ? i * 8 : (3 - i) * 8;
-            output[offset + i] = static_cast<char>((value >> shift) & 0xffU);
-        }
-    }
-
-    double ReadDouble(std::size_t offset, bool little_endian) const {
-        std::uint64_t bits = 0;
-        for (unsigned i = 0; i < 8; ++i) {
-            const auto byte = static_cast<std::uint8_t>(output[offset + i]);
-            const unsigned shift = little_endian ? i * 8 : (7 - i) * 8;
-            bits |= static_cast<std::uint64_t>(byte) << shift;
-        }
-        double value;
-        static_assert(sizeof(value) == sizeof(bits), "WKB requires 64-bit doubles");
-        std::memcpy(&value, &bits, sizeof(value));
-        return value;
-    }
-
-    void WriteDouble(std::size_t offset, double value, bool little_endian) {
-        std::uint64_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned shift = little_endian ? i * 8 : (7 - i) * 8;
-            output[offset + i] = static_cast<char>((bits >> shift) & 0xffU);
-        }
+        if (little_endian != HostLittleEndian()) value = ByteSwap32(value);
+        std::memcpy(output + offset, &value, sizeof(value));
     }
 
     static GeometryType DecodeType(std::uint32_t raw_type) {
@@ -107,7 +135,8 @@ private:
         const auto numeric_type = raw_type & ~(EWKB_Z | EWKB_M | EWKB_SRID);
         const auto iso_dimensions = numeric_type / 1000U;
         const auto base = numeric_type % 1000U;
-        if (iso_dimensions > 3 || base < 1 || base > 7) {
+        if (iso_dimensions > 3 ||
+            (!(base >= 1 && base <= 12) && !(base >= 15 && base <= 17) && base != 21)) {
             Fail("Unsupported or invalid WKB geometry type");
         }
 
@@ -134,47 +163,138 @@ private:
         Fail("Unsupported coordinate reference system");
     }
 
-    void Coordinate(unsigned dimensions, bool little_endian) {
-        const std::size_t stride = static_cast<std::size_t>(dimensions) * 8;
-        Require(stride);
-        double x = ReadDouble(position, little_endian);
-        double y = ReadDouble(position + 8, little_endian);
-        // WKB represents POINT EMPTY with NaN coordinates. Keep the original
-        // NaN payloads and all untouched Z/M bytes, including signaling NaNs.
-        if (from != to && !(std::isnan(x) && std::isnan(y))) {
-            TransformXY(x, y, from, to);
-            WriteDouble(position, x, little_endian);
-            WriteDouble(position + 8, y, little_endian);
+    template <bool Little, TransformKind Kind>
+    static void TransformCoordinatesLoop(char *ptr, std::size_t count, std::size_t stride) {
+        char *const end = ptr + count * stride;
+        char *const pair_end = ptr + (count & ~std::size_t{1}) * stride;
+        const std::size_t pair_stride = stride * 2;
+        for (char *p0 = ptr; p0 < pair_end; p0 += pair_stride) {
+            char *const p1 = p0 + stride;
+            double x0 = LoadDouble<Little>(p0);
+            double y0 = LoadDouble<Little>(p0 + 8);
+            double x1 = LoadDouble<Little>(p1);
+            double y1 = LoadDouble<Little>(p1 + 8);
+            const bool in0 = InChina(y0, x0);
+            const bool in1 = InChina(y1, x1);
+            if (in0 && in1) {
+                ApplyInsidePair<Kind>(x0, y0, x1, y1);
+                StoreDouble<Little>(p0, x0);
+                StoreDouble<Little>(p0 + 8, y0);
+                StoreDouble<Little>(p1, x1);
+                StoreDouble<Little>(p1 + 8, y1);
+            } else {
+                if (in0) {
+                    ApplyInside<Kind>(x0, y0);
+                    StoreDouble<Little>(p0, x0);
+                    StoreDouble<Little>(p0 + 8, y0);
+                }
+                if (in1) {
+                    ApplyInside<Kind>(x1, y1);
+                    StoreDouble<Little>(p1, x1);
+                    StoreDouble<Little>(p1 + 8, y1);
+                }
+            }
         }
-        position += stride;
+        if (pair_end < end) {
+            double x0 = LoadDouble<Little>(pair_end);
+            double y0 = LoadDouble<Little>(pair_end + 8);
+            if (InChina(y0, x0)) {
+                ApplyInside<Kind>(x0, y0);
+                StoreDouble<Little>(pair_end, x0);
+                StoreDouble<Little>(pair_end + 8, y0);
+            }
+        }
     }
 
-    void CoordinateSequence(unsigned dimensions, bool little_endian) {
-        const auto count = ReadUInt32(little_endian);
-        const std::size_t stride = static_cast<std::size_t>(dimensions) * 8;
-        // Dividing first also prevents count * stride from overflowing.
-        if (count > (output.size() - position) / stride) {
+    template <bool Little>
+    static void DispatchCoordinates(char *ptr, std::size_t count, std::size_t stride, TransformKind k) {
+        switch (k) {
+        case TransformKind::Wgs2Gcj: TransformCoordinatesLoop<Little, TransformKind::Wgs2Gcj>(ptr, count, stride); return;
+        case TransformKind::Gcj2Wgs: TransformCoordinatesLoop<Little, TransformKind::Gcj2Wgs>(ptr, count, stride); return;
+        case TransformKind::Gcj2Bd: TransformCoordinatesLoop<Little, TransformKind::Gcj2Bd>(ptr, count, stride); return;
+        case TransformKind::Bd2Gcj: TransformCoordinatesLoop<Little, TransformKind::Bd2Gcj>(ptr, count, stride); return;
+        case TransformKind::Wgs2Bd: TransformCoordinatesLoop<Little, TransformKind::Wgs2Bd>(ptr, count, stride); return;
+        case TransformKind::Bd2Wgs: TransformCoordinatesLoop<Little, TransformKind::Bd2Wgs>(ptr, count, stride); return;
+        }
+    }
+
+    void Coordinates(unsigned dimensions, bool little, std::size_t count) {
+        const std::size_t stride = dimensions * 8;
+        if (count > (size - position) / stride) {
             Fail("WKB coordinate count exceeds the available payload");
         }
-        for (std::uint32_t i = 0; i < count; ++i) {
-            Coordinate(dimensions, little_endian);
+        char *const start = output + position;
+        position += count * stride;
+        if (from == to || count == 0) {
+            return;
         }
+        if (count == 1) {
+            double x = little ? LoadDouble<true>(start) : LoadDouble<false>(start);
+            double y = little ? LoadDouble<true>(start + 8) : LoadDouble<false>(start + 8);
+            if (InChina(y, x)) {
+                ApplyInsideKind(x, y, kind);
+                if (little) {
+                    StoreDouble<true>(start, x);
+                    StoreDouble<true>(start + 8, y);
+                } else {
+                    StoreDouble<false>(start, x);
+                    StoreDouble<false>(start + 8, y);
+                }
+            }
+            return;
+        }
+        if (little) DispatchCoordinates<true>(start, count, stride, kind);
+        else DispatchCoordinates<false>(start, count, stride, kind);
     }
 
-    void Geometry(unsigned depth, std::uint32_t expected_base, unsigned expected_dimension_flags) {
-        if (depth > 128) {
-            Fail("WKB nesting depth exceeds 128 geometries");
-        }
+    bool ByteOrder() {
         const auto byte_order = ReadByte();
         if (byte_order > 1) {
             Fail("Invalid WKB byte-order marker");
         }
-        const bool little_endian = byte_order == 1;
+        return byte_order == 1;
+    }
+
+    void NurbsCurve(unsigned dimensions, bool little) {
+        ReadUInt32(little); // Degree
+        const auto count = ReadUInt32(little);
+        if (count > (size - position) / (dimensions * 8 + 2)) {
+            Fail("WKB control point count exceeds the available payload");
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            Coordinates(dimensions, ByteOrder(), 1);
+            if (ReadByte()) { // Optional weight
+                Require(8);
+                position += 8;
+            }
+        }
+        const auto knots = ReadUInt32(little);
+        if (knots > (size - position) / 8) Fail("WKB knot count exceeds the available payload");
+        position += static_cast<std::size_t>(knots) * 8;
+    }
+
+    static bool ValidMember(std::uint32_t parent, std::uint32_t child) {
+        switch (parent) {
+        case 4: case 5: case 6: return child == parent - 3;
+        case 9: return child == 2 || child == 8 || child == 21; // CompoundCurve
+        case 10: case 11: return child == 2 || child == 8 || child == 9 || child == 21;
+        case 12: return child == 3 || child == 10; // MultiSurface
+        case 15: return child == 3; // PolyhedralSurface
+        case 16: return child == 17; // TIN
+        default: return true; // Root or GeometryCollection
+        }
+    }
+
+    void Geometry(unsigned depth, std::uint32_t parent, unsigned expected_dimension_flags) {
+        if (depth > 128) {
+            Fail("WKB nesting depth exceeds 128 geometries");
+        }
+        const bool little_endian = ByteOrder();
         const auto type = DecodeType(ReadUInt32(little_endian));
-        if (expected_base != 0 && type.base != expected_base) {
+        if (!ValidMember(parent, type.base)) {
             Fail("Invalid WKB multi-geometry member type");
         }
-        if (expected_base != 0 && type.dimension_flags != expected_dimension_flags) {
+        if (parent != 0 && parent != 7 && type.dimension_flags != expected_dimension_flags) {
             Fail("Inconsistent WKB multi-geometry member dimensionality");
         }
         if (type.has_srid) {
@@ -185,29 +305,33 @@ private:
 
         switch (type.base) {
         case 1: // Point
-            Coordinate(type.dimensions, little_endian);
+            Coordinates(type.dimensions, little_endian, 1);
+            return;
+        case 21: // NURBSCurve
+            NurbsCurve(type.dimensions, little_endian);
             return;
         case 2: // LineString
-            CoordinateSequence(type.dimensions, little_endian);
+        case 8: // CircularString
+            Coordinates(type.dimensions, little_endian, ReadUInt32(little_endian));
             return;
-        case 3: { // Polygon
+        case 3: // Polygon
+        case 17: { // Triangle
             const auto ring_count = ReadUInt32(little_endian);
-            if (ring_count > (output.size() - position) / 4) {
+            if (ring_count > (size - position) / 4) {
                 Fail("WKB ring count exceeds the available payload");
             }
             for (std::uint32_t i = 0; i < ring_count; ++i) {
-                CoordinateSequence(type.dimensions, little_endian);
+                Coordinates(type.dimensions, little_endian, ReadUInt32(little_endian));
             }
             return;
         }
-        default: { // MultiPoint, MultiLineString, MultiPolygon, GeometryCollection
+        default: { // Collections of nested geometries
             const auto member_count = ReadUInt32(little_endian);
-            if (member_count > (output.size() - position) / 5) {
+            if (member_count > (size - position) / 5) {
                 Fail("WKB geometry count exceeds the available payload");
             }
-            const auto child_base = type.base == 7 ? 0U : type.base - 3;
             for (std::uint32_t i = 0; i < member_count; ++i) {
-                Geometry(depth + 1, child_base, type.dimension_flags);
+                Geometry(depth + 1, type.base, type.dimension_flags);
             }
             return;
         }
@@ -218,7 +342,10 @@ private:
 } // namespace detail
 
 inline std::string TransformWKB(const char *data, std::size_t size, Crs from, Crs to) {
-    return detail::WKBTransformer(data, size, from, to).Run();
+    if (!data || size < 5) throw std::invalid_argument("Truncated WKB geometry header");
+    std::string output(data, size);
+    detail::WKBTransformer(output.data(), size, from, to).Run();
+    return output;
 }
 
 } // namespace eviltransform

@@ -74,8 +74,8 @@ class WKB:
         return cls(raw, points)
 
     @classmethod
-    def polygon(cls, rings, endian="<"):
-        raw = cls.header(3, endian) + struct.pack(endian + "I", len(rings))
+    def polygon(cls, rings, endian="<", kind=3):
+        raw = cls.header(kind, endian) + struct.pack(endian + "I", len(rings))
         points = []
         for ring in rings:
             raw += struct.pack(endian + "I", len(ring))
@@ -219,16 +219,67 @@ class IntegrationTests(unittest.TestCase):
                                   "WGS84.*GCJ02.*BD09|supports")
         self.assert_error("SELECT ST_EvilTransform(ST_Point(120,30),'WGS84','nonsense:bad');", "CRS|projection|transform")
 
+    def test_region_and_composed_transforms(self):
+        # Includes secondary and overflow spans, islands and cities in the old bbox.
+        inside = [BEIJING, (114.1589, 22.2819), (113.5439, 22.1987), (121.5654, 25.033),
+                  (119.936, 26.158), (109.115, 21.041), (73.92, 39.698), (135.04, 48.374),
+                  (123.262, 53.558), (109.56, 18.161), (101.682, 21.186)]
+        outside = [(126.978, 37.5665), (105.8342, 21.0278), (106.9057, 47.8864),
+                   (77.209, 28.6139), (122.992, 24.468), (121.97, 20.4487),
+                   (109.56, math.nextafter(18.125, 0)), (123.26, 53.625),
+                   (135.0673828125, 48.35), (math.nan, 30), (120, math.inf)]
+        for src, dst, *_ in PATHS:
+            with self.subTest(src=src, dst=dst):
+                points = inside + outside
+                line = WKB.sequence(2, [(xy, None) for xy in points], endian=">")
+                rows = self.cli.query(f"SELECT hex(EvilTransformWKB(from_hex('{line.raw.hex()}'),"
+                                      f"'{src}','{dst}')) AS h;")
+                result = bytes.fromhex(rows[0]["h"])
+                for i, (offset, _, _) in enumerate(line.points):
+                    self.assertEqual(result[offset:offset+16] != line.raw[offset:offset+16],
+                                     i < len(inside), points[i])
+        # Right edge of the southernmost band. GCJ falls outside after the first leg.
+        x = 72 + 38536 / 1024 - 1e-7
+        row = self.cli.query(f"""
+            WITH p AS (SELECT ST_Point({x},18.15) g)
+            SELECT ST_X(ST_EvilTransform(g,'WGS84','GCJ02')) gcj,
+                   ST_X(ST_EvilTransform(g,'WGS84','BD09')) bd FROM p;
+        """)[0]
+        self.assertGreater(row["gcj"], x + 1e-7)
+        self.assertGreater(row["bd"], row["gcj"] + 0.006)
+
     def test_geometry_families_endian_dimensions_and_empty(self):
         inside = (BEIJING, GCJ_BEIJING)
         outside = ((-120.0, 30.0), (-120.0, 30.0))
         line = WKB.sequence(2, [inside, outside])
         polygon = WKB.polygon([[inside, outside, inside, inside]])
+        arc = WKB.sequence(8, [inside, inside, outside], endian=">")
+        compound = WKB.collection(9, [line, arc])
+        curved = WKB.collection(10, [compound])
+        triangle = WKB.polygon([[inside, outside, inside, inside]], kind=17)
+        # NURBS control points carry individual byte orders and optional weights.
+        raw = WKB.header(3021) + struct.pack("<II", 1, 2)
+        controls = []
+        for order in (">", "<"):
+            raw += bytes([order == "<"])
+            controls.append((len(raw), order, GCJ_BEIJING))
+            raw += struct.pack(order + "ddddB", *BEIJING, 12, 34, order == ">")
+            if order == ">":
+                raw += struct.pack(">d", 0.75)
+        nurbs = WKB(raw + struct.pack("<Idddd", 4, 0, 0, 1, 1), controls)
         nan = float("nan")
         fixtures = {
             "point_little": WKB.point(),
             "point_big": WKB.point(endian=">"),
             "line": line,
+            "arc": arc,
+            "compound": compound,
+            "curved": curved,
+            "multicurve": WKB.collection(11, [compound, arc, line]),
+            "multisurface": WKB.collection(12, [curved, polygon]),
+            "polyhedral": WKB.collection(15, [polygon]),
+            "tin": WKB.collection(16, [triangle]),
+            "nurbs": nurbs,
             "polygon": polygon,
             "multipoint": WKB.collection(4, [WKB.point(), WKB.point(*outside, endian=">")]),
             "multiline": WKB.collection(5, [line]),
@@ -265,12 +316,21 @@ class IntegrationTests(unittest.TestCase):
         row = self.cli.query("""
             SELECT ST_IsEmpty(ST_EvilTransform(ST_GeomFromText('LINESTRING EMPTY'),'WGS84','GCJ02')) AS empty,
                    ST_EvilTransform(NULL::GEOMETRY,'WGS84','GCJ02') IS NULL AS geom_null,
+                   (SELECT ST_EvilTransform(g, '', 'GCJ02') IS NULL FROM (VALUES (NULL::GEOMETRY)) t(g)) AS col_null_empty_src,
+                   (SELECT ST_EvilTransform(g, '   ', 'GCJ02') IS NULL FROM (VALUES (NULL::GEOMETRY)) t(g)) AS col_null_ws_src,
                    ST_EvilTransform(ST_Point(1,2),NULL::VARCHAR,'GCJ02') IS NULL AS src_null,
                    ST_EvilTransform(ST_Point(1,2),NULL::VARCHAR,'') IS NULL AS null_before_invalid_target,
                    ST_EvilTransform(ST_Point(1,2),'',NULL::VARCHAR) IS NULL AS null_before_invalid_source,
                    EvilTransformWKB(NULL::BLOB,'WGS84','GCJ02') IS NULL AS blob_null;
         """)[0]
         self.assertTrue(all(row.values()), row)
+        for sql in (
+            "SELECT ST_EvilTransform(ST_Point(120,30),'','GCJ02');",
+            "SELECT ST_EvilTransform(ST_Point(120,30),'','');",
+            "SELECT ST_EvilTransform(ST_Point(120,30),'WGS84','   ');",
+        ):
+            with self.subTest(empty_crs=sql):
+                self.assert_error(sql, "empty")
 
     def test_wkb_rejects_corruption_at_the_public_boundary(self):
         header = WKB.header
@@ -280,6 +340,10 @@ class IntegrationTests(unittest.TestCase):
         cases = {
             "header": (b"\x01\x01", "truncated|header"),
             "byte_order": (b"\x02" + struct.pack("<I", 1) + b"\0" * 16, "byte.order"),
+            "tin_member": (WKB.collection(16, [WKB.polygon([])]).raw, "member"),
+            "nurbs_count": (header(21) + struct.pack("<II", 2, 0xFFFFFFFF), "count"),
+            "nurbs_knots": (header(21) + struct.pack("<III", 2, 0, 0xFFFFFFFF), "knot"),
+            "nurbs_weight": (header(21) + struct.pack("<IIBddB", 1, 1, 1, 1, 2, 1), "truncated"),
             "geometry_type": (header(99), "type|unsupported"),
             "point_payload": (header(1) + b"\0" * 8, "truncated|payload"),
             "count": (header(2) + struct.pack("<I", 0xFFFFFFFF), "count|payload"),
@@ -322,6 +386,50 @@ class IntegrationTests(unittest.TestCase):
                 self.assert_xy(struct.unpack_from("<dd", bytes.fromhex(row["h"]), 5), expected, tolerance)
                 self.assert_xy((row["x"], row["y"]), expected, tolerance)
 
+    def test_vectorized_point_batch_and_mixed_geometries(self):
+        in_le = WKB.point(BEIJING, BD_BEIJING).raw.hex()
+        out_le = WKB.point((126.978, 37.5665), (126.978, 37.5665)).raw.hex()
+        in_be = WKB.point(BEIJING, BD_BEIJING, endian=">").raw.hex()
+        line_le = WKB.sequence(2, [(BEIJING, BD_BEIJING), ((126.978, 37.5665), (126.978, 37.5665))]).raw.hex()
+        rows = self.cli.query(f"""
+            WITH data AS (
+                SELECT i,
+                       CASE i % 7
+                           WHEN 0 THEN from_hex('{in_le}')
+                           WHEN 1 THEN from_hex('{in_le}')
+                           WHEN 2 THEN from_hex('{out_le}')
+                           WHEN 3 THEN from_hex('{in_le}')
+                           WHEN 4 THEN from_hex('{in_be}')
+                           WHEN 5 THEN from_hex('{line_le}')
+                           ELSE from_hex('{out_le}')
+                       END AS raw
+                FROM range(4500) AS r(i)
+            ), transformed AS (
+                SELECT i,
+                       EvilTransformWKB(raw, 'WGS84', 'BD09') AS res,
+                       EvilTransformWKB(raw, 'WGS84', 'WGS84') = raw AS same_ok
+                FROM data
+            )
+            SELECT i % 7 AS kind, count(*) AS cnt, bool_and(same_ok) AS all_same,
+                   min(hex(res)) AS min_h, max(hex(res)) AS max_h
+            FROM transformed GROUP BY 1 ORDER BY 1;
+        """)
+        self.assertEqual(len(rows), 7)
+        for row in rows:
+            self.assertTrue(row["all_same"], row)
+            self.assertEqual(row["min_h"], row["max_h"], row)
+            raw = bytes.fromhex(row["min_h"])
+            kind = row["kind"]
+            if kind in (0, 1, 3):
+                self.assert_xy(struct.unpack_from("<dd", raw, 5), BD_BEIJING, 3e-5)
+            elif kind in (2, 6):
+                self.assertEqual(raw.hex(), out_le)
+            elif kind == 4:
+                self.assert_xy(struct.unpack_from(">dd", raw, 5), BD_BEIJING, 3e-5)
+            elif kind == 5:
+                self.assert_xy(struct.unpack_from("<dd", raw, 9), BD_BEIJING, 3e-5)
+                self.assert_xy(struct.unpack_from("<dd", raw, 25), (126.978, 37.5665), 0.0)
+
     def test_jenks_lists_against_exhaustive_weighted_partitions(self):
         cases = [
             ([1, 1, 2, 3, 10, 11, 11, 12, 30], 3),
@@ -333,6 +441,10 @@ class IntegrationTests(unittest.TestCase):
             ([1, None, 10, 11, None], 1),
             ([1e200, 1.01e200, 1.02e200, 4e200, 4.01e200], 2),
             ([-1e308, -9e307, 9e307, 1e308], 2),
+            ([-1e16, 1, 2, 3, 10, 11, 12, 1e16], 4),
+            ([0, 1e9+1, 1e9+2, 1e9+3, 1e9+10, 1e9+11, 1e9+12], 3),
+            ([1e-200, 1e-200, 2e-200, 3e-200, 1e-199, 1.1e-199, 1.2e-199], 2),
+            ([-0.0, 0, -4, -3, 2, 8, 100, 101], 5),
             ([], 2),
             ([None, None], 2),
         ]
@@ -358,6 +470,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertIsNone(row["null_list"])
         self.assertIsNone(row["null_k"])
         self.assertIsNone(row["null_invert"])
+
+    def test_jenks_large_list_and_aggregate_agree(self):
+        for n in (4096, 70000):
+            row = self.cli.query(f"""
+                WITH data AS (SELECT (i % 7) * 1000000 + i % 1000 AS x FROM range({n}) t(i))
+                SELECT ST_JenksBins(list(x), 7) AS bins, ST_JenksBinsAgg(x, 7) AS upper_edges
+                FROM data;
+            """)[0]
+            self.assertEqual(row["bins"], row["upper_edges"])
+            self.assertEqual([int(edge // 1000000) for edge in row["bins"]], list(range(7)))
 
     def test_jenks_parallel_aggregate_grouping_nulls_and_combine(self):
         pattern = [1, 1, 2, 10, 11, 11, 12, 30]

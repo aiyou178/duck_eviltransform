@@ -5,7 +5,7 @@
 Initial release: **0.1**. [Build and test](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml).
 
 DuckDB extension ported from [aiyou178/pg_eviltransform](https://github.com/aiyou178/pg_eviltransform),
-source version `0.0.7`, commit `434b8fb97aee24931e56c8a4686dea292e63df8c`.
+source version `0.1.0`, commit `3fbab27c554f027b8eac462bc392169f1928802e`.
 It adds WGS84 / GCJ02 / BD09 coordinate transformations and exact Jenks natural breaks.
 Standard coordinate projections use DuckDB's `spatial` extension and its bundled PROJ database.
 
@@ -113,10 +113,20 @@ malformed/truncated WKB, trailing bytes, unsupported types and nesting beyond 12
 The geometry interface preserves the geometry content through `spatial` WKB conversion;
 it does not attach custom CRS metadata to its output. Keep the CRS alongside stored data.
 
-The port deliberately retains the original approximate GCJ02 inverse, Earth radius
-`6378137`, and its rectangular China guard (`72.004..137.8347`, `0.8293..55.8271`).
-Outside that guard the custom formulas leave coordinates unchanged. Round trips are
-approximate. Standard projection accuracy and Z treatment follow `spatial`/PROJ.
+The raw WKB API also accepts CircularString, CompoundCurve, CurvePolygon,
+MultiCurve, MultiSurface, PolyhedralSurface, TIN, Triangle and the upstream
+NURBSCurve encoding (type 21). It transforms control points and preserves
+weights and knots. The geometry macro is limited to types supported by DuckDB spatial.
+
+The custom formulas use Earth radius `6378137` and an approximate GCJ02 inverse.
+The regional check covers Mainland China, Hong Kong, Macau and Taiwan using 568
+latitude bands of 1/16 degree with separate longitude spans. This approximation
+includes some coastal waters and can misclassify points near borders. The check
+runs once per input vertex. Outside the region, XY stays unchanged, including in
+neighboring cities such as Seoul and Hanoi. Standard projections still use PROJ.
+
+When upgrading from the single bounding rectangle, recompute affected stored
+results from their original coordinates and rebuild dependent indexes.
 
 ## Jenks natural breaks
 
@@ -141,9 +151,10 @@ The aggregate stores distinct values and their frequencies and supports parallel
 combine, without materializing an input list. `breaks` and `invert` must be constant
 within each group, including rows whose value is NULL. A NULL configuration parameter
 returns NULL (for aggregates, any such row makes the group's result NULL).
-Memory grows with distinct values and the number of classes. The exact dynamic program
-uses weighted variance and divide-and-conquer optimization, with normalized long-double
-arithmetic for large finite inputs.
+The weighted dynamic program uses SMAWK row minima and a linear scan for two
+classes. A variance tree handles cancellation near large outliers. When the
+split table would exceed 256 MiB, Hirschberg reconstruction limits workspace.
+Other working memory still grows with the number of distinct values.
 
 ## Differences from PostgreSQL
 
@@ -151,7 +162,7 @@ arithmetic for large finite inputs.
   two-argument overload is not emulated; custom CRS metadata cannot be inferred reliably.
 - `ST_JenksBins` takes a list; the streaming aggregate is named `ST_JenksBinsAgg` to avoid
   a scalar/aggregate catalog-name collision in DuckDB.
-- The PostGIS GSERIALIZED/librttopo layer, pgrx, packaging, migration SQL and regex benchmark
+- The PostGIS GSERIALIZED layer, pgrx, packaging, migration SQL and regex benchmark
   baseline are replaced by the DuckDB C extension API and a binary WKB vertex walker.
 
 ## Validation
@@ -170,10 +181,9 @@ reference coordinates, geometry/WKB structure, projection delegation, vectorized
 NULLs/errors, exact Jenks partitions and aggregate lifecycle. CI builds on Linux, macOS
 and Windows; a workflow configuration is not evidence of a completed CI run.
 
-Local validation on 2026-10-22: the same macOS ARM64 release binary passed all 9
-integration groups on DuckDB 1.4.0 (`b8a06e4a22`) and 2.0.0 (`d54cbbe3df`), including
-the 1,048,576-row parallel Jenks case. Current Linux/macOS/Windows CI results and
-the additional community build-protocol check are available in the linked workflow.
+To run standalone band and Jenks regression tests, configure CMake with
+`-DEVILTRANSFORM_BUILD_TESTS=ON`, build, then run
+`ctest --test-dir build/release -C Release --output-on-failure`.
 
 ## License and attribution
 

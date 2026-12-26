@@ -4,8 +4,8 @@
 
 初始版本：**0.1**。[构建与测试](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml)。
 
-将 [pg_eviltransform](https://github.com/aiyou178/pg_eviltransform) `0.0.7`
-（`434b8fb97aee24931e56c8a4686dea292e63df8c`）迁移为 DuckDB 原生扩展，支持
+将 [pg_eviltransform](https://github.com/aiyou178/pg_eviltransform) `0.1.0`
+（`3fbab27c554f027b8eac462bc392169f1928802e`）迁移为 DuckDB 原生扩展，支持
 WGS84／GCJ02／BD09 坐标转换及精确 Jenks 自然断点分箱。普通投影转换委托给
 DuckDB 的 `spatial` 扩展及其内置 PROJ 数据库。
 
@@ -94,9 +94,16 @@ WKB 接口仅支持 WGS84／GCJ02／BD09；支持双字节序、ISO Z/M/ZM、EWK
 尾随字节及超过 128 层嵌套的输入。几何接口通过 `spatial` 的 WKB 转换保存内容，
 不为输出附加自定义 CRS 元数据，存储时请同时保存坐标系名称。
 
-保留原插件的地球半径 `6378137`、GCJ02 近似逆变换和中国矩形边界判断
-（经度 `72.004..137.8347`、纬度 `0.8293..55.8271`），边界外自定义公式不偏移。
-往返转换有近似误差；标准投影精度和 Z 处理由 `spatial`／PROJ 决定。
+原始 WKB 接口还支持 CircularString、CompoundCurve、CurvePolygon、MultiCurve、
+MultiSurface、PolyhedralSurface、TIN、Triangle 和上游的 NURBSCurve（类型 21）
+编码。转换控制点时保留权重和节点向量。几何宏支持的类型取决于 DuckDB spatial。
+
+地球半径仍为 `6378137`，GCJ02 逆变换为近似值。自定义转换覆盖中国大陆、香港、
+澳门和台湾，按纬度划分为 568 个宽 1/16 度的条带，每条可包含多个独立经度区间。
+该近似范围包含部分近海水域，边界附近可能存在误判。每个输入顶点只判断一次，
+范围外的坐标（如首尔、河内）保持原值。标准投影仍由 PROJ 处理。
+
+从旧版单一矩形范围升级时，请用原始坐标重新计算受影响的存储结果，并重建相关索引。
 
 ## Jenks 自然断点
 
@@ -115,13 +122,15 @@ FROM (VALUES (1),(2),(3),(10),(11),(12)) AS t(value);
 
 同一聚合组的类别数和第三参数必须一致（值为 NULL 的行也检查），参数为 NULL
 则该组返回 NULL。算法保存不同值及频次，内存随不同值数量和类别数增长，
-使用加权动态规划、分治优化、归一化 long double 计算。
+加权动态规划使用 SMAWK 求行最小值，两类分箱直接线性扫描。
+遇到大离群值引起的精度损失时使用方差树。分割表超过 256 MiB 时改用
+Hirschberg 算法重建分组，其余工作内存随不同取值数量增长。
 
 ## 与 PostgreSQL 版本的差异
 
 - 采用三个参数明确源、目标 CRS，不模拟从 PostGIS SRID 推断源的两参数形式。
 - DuckDB 中列表函数和聚合函数分开命名为 `ST_JenksBins`／`ST_JenksBinsAgg`。
-- pgrx、PostGIS GSERIALIZED、librttopo、PG 包和升级 SQL 改为 DuckDB C API
+- pgrx、PostGIS GSERIALIZED、PG 包和升级 SQL 改为 DuckDB C API
   与二进制 WKB 遍历；未移植仅供比较的 PL/pgSQL 正则基准。
 
 ## 验证
@@ -137,10 +146,9 @@ make test_integration DUCKDB=.deps/duckdb-v2/duckdb
 向量化和 NULL／异常路径、Jenks 精确分组与聚合生命周期。
 CI 配置覆盖 Linux、macOS、Windows；配置文件本身不代表远程 CI 已通过。
 
-2026-10-22 本地实测：同一份 macOS ARM64 release 二进制分别在 DuckDB 1.4.0
-（`b8a06e4a22`）和 2.0.0（`d54cbbe3df`）通过全部 9 组集成测试，包含
-1,048,576 行并行 Jenks 聚合。Linux／macOS／Windows 的当前 CI 状态及额外的
-community 构建协议检查见上方工作流链接。
+如需独立测试条带边界和 Jenks 算法，请在配置 CMake 时添加
+`-DEVILTRANSFORM_BUILD_TESTS=ON`，构建后执行
+`ctest --test-dir build/release -C Release --output-on-failure`。
 
 ## 许可
 
