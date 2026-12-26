@@ -1,5 +1,6 @@
 .DEFAULT_GOAL := all
-PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+# extension-ci-tools passes this unquoted to CMake. Keep paths with spaces intact.
+PROJ_DIR := .
 
 EXTENSION_NAME := eviltransform
 USE_UNSTABLE_C_API := 0

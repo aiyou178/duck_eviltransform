@@ -36,8 +36,9 @@ jobs:
           cli=.deps/duckdb/duckdb
           if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
           platform=$("$cli" -csv -noheader :memory: 'PRAGMA platform;' | tr -d '\r')
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM="$platform"
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM="$platform" -DEVILTRANSFORM_BUILD_TESTS=ON
           cmake --build build/release --config Release --parallel
+          ctest --test-dir build/release -C Release --output-on-failure
       - name: Integration tests
         run: |
           cli=.deps/duckdb/duckdb

@@ -1,4 +1,5 @@
 #include "jenks.hpp"
+#include "jenks_core.hpp"
 
 #include "duckdb_extension.h"
 
@@ -9,7 +10,6 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,203 +18,25 @@ DUCKDB_EXTENSION_EXTERN
 namespace eviltransform {
 namespace {
 
-using WeightedValue = std::pair<double, uint64_t>;
+using jenks::Breaks;
+using jenks::Counts;
 
-class Counts {
-public:
-    void Add(double value, uint64_t count = 1) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("Jenks input must contain only finite DOUBLE values");
-        }
-        // SQL regards -0 and +0 as the same value.
-        if (value == 0.0) {
-            value = 0.0;
-        }
-        uint64_t key;
-        std::memcpy(&key, &value, sizeof(key));
-        if (count > std::numeric_limits<uint64_t>::max() - total) {
-            throw std::overflow_error("too many Jenks input values");
-        }
-        auto entry = counts.emplace(key, 0).first;
-        if (count > std::numeric_limits<uint64_t>::max() - entry->second) {
-            throw std::overflow_error("too many Jenks input values");
-        }
-        entry->second += count;
-        total += count;
-    }
-
-    void Merge(const Counts &other) {
-        for (const auto &entry : other.counts) {
-            double value;
-            std::memcpy(&value, &entry.first, sizeof(value));
-            Add(value, entry.second);
-        }
-    }
-
-    bool Empty() const {
-        return total == 0;
-    }
-
-    std::vector<WeightedValue> Sorted() const {
-        std::vector<WeightedValue> result;
-        result.reserve(counts.size());
-        for (const auto &entry : counts) {
-            double value;
-            std::memcpy(&value, &entry.first, sizeof(value));
-            result.emplace_back(value, entry.second);
-        }
-        std::sort(result.begin(), result.end(), [](const WeightedValue &left, const WeightedValue &right) {
-            return left.first < right.first;
-        });
-        return result;
-    }
-
-private:
-    std::unordered_map<uint64_t, uint64_t> counts;
-    uint64_t total = 0;
-};
-
-struct Prefixes {
-    std::vector<long double> original;
-    std::vector<long double> weights;
-    std::vector<long double> weight;
-    std::vector<long double> sum;
-    std::vector<long double> sum_sq;
-    long double scale;
-
-    explicit Prefixes(const std::vector<WeightedValue> &input)
-        : original(input.size()), weights(input.size()), weight(input.size() + 1, 0),
-          sum(input.size() + 1, 0), sum_sq(input.size() + 1, 0), scale(0) {
-        const long double minimum = input.front().first;
-        const long double maximum = input.back().first;
-        scale = std::max(std::fabs(minimum), std::fabs(maximum));
-        // Translation is safe even where long double has the DOUBLE exponent
-        // range: same-sign subtraction cannot overflow; crossing zero uses 0.
-        const long double origin = minimum > 0 ? minimum : (maximum < 0 ? maximum : 0);
-        for (size_t i = 0; i < input.size(); ++i) {
-            const long double x = scale == 0 ? 0 : (static_cast<long double>(input[i].first) - origin) / scale;
-            const long double w = static_cast<long double>(input[i].second);
-            original[i] = input[i].first;
-            weights[i] = w;
-            weight[i + 1] = weight[i] + w;
-            sum[i + 1] = sum[i] + x * w;
-            sum_sq[i + 1] = sum_sq[i] + x * x * w;
-        }
-    }
-
-    long double Variance(size_t start, size_t end) const {
-        if (end - start <= 1) {
-            return 0;
-        }
-        const long double w = weight[end] - weight[start];
-        const long double s = sum[end] - sum[start];
-        const long double ss = sum_sq[end] - sum_sq[start];
-        const long double correction = s * s / w;
-        const long double cost = ss - correction;
-        // Prefix subtraction is fast, but can lose close clusters beside much
-        // larger values. Recompute those ranges with weighted Welford updates.
-        const long double uncertainty = 64 * std::numeric_limits<long double>::epsilon() *
-                                        (std::fabs(sum_sq[end]) + std::fabs(sum_sq[start]) +
-                                         std::fabs(correction));
-        if (cost > uncertainty) {
-            return cost;
-        }
-        long double running_weight = 0;
-        long double mean = 0;
-        long double m2 = 0;
-        const long double origin = original[start];
-        for (size_t i = start; i < end; ++i) {
-            // Recenter from the original doubles so a close cluster does not
-            // inherit rounding from translation against the global origin.
-            const long double x = (std::signbit(original[i]) == std::signbit(origin))
-                                      ? (original[i] - origin) / scale
-                                      : original[i] / scale - origin / scale;
-            const long double next_weight = running_weight + weights[i];
-            const long double delta = x - mean;
-            const long double next_mean = mean + delta * weights[i] / next_weight;
-            m2 += weights[i] * delta * (x - next_mean);
-            mean = next_mean;
-            running_weight = next_weight;
-        }
-        return std::max(static_cast<long double>(0), m2);
-    }
-};
-
-void ComputeRow(size_t classes, size_t left, size_t right, size_t opt_left, size_t opt_right,
-                const std::vector<long double> &previous, std::vector<long double> &current,
-                std::vector<size_t> &splits, const Prefixes &prefix) {
-    if (left > right) {
-        return;
-    }
-    const size_t mid = left + (right - left) / 2;
-    const size_t first = std::max(opt_left, classes - 1);
-    const size_t last = std::min(opt_right, mid - 1);
-    long double best = std::numeric_limits<long double>::infinity();
-    size_t best_split = first;
-    for (size_t split = first; split <= last; ++split) {
-        const long double cost = previous[split] + prefix.Variance(split, mid);
-        if (cost < best) {
-            best = cost;
-            best_split = split;
-        }
-    }
-    current[mid] = best;
-    splits[mid] = best_split;
-    if (left < mid) {
-        ComputeRow(classes, left, mid - 1, opt_left, best_split, previous, current, splits, prefix);
-    }
-    if (mid < right) {
-        ComputeRow(classes, mid + 1, right, best_split, opt_right, previous, current, splits, prefix);
-    }
+EVILTRANSFORM_FORCE_INLINE bool Valid(const uint64_t *mask, idx_t row) {
+    return !mask || (mask[row >> 6] & (uint64_t{1} << (row & 63))) != 0;
 }
 
-std::vector<double> Breaks(const Counts &counts, int32_t breaks, bool invert) {
-    if (breaks < 1) {
-        throw std::invalid_argument("Jenks breaks must be greater than or equal to 1");
+bool HasAnyNull(const uint64_t *mask, idx_t count) {
+    if (!mask || count == 0) return false;
+    const idx_t full_words = count >> 6;
+    for (idx_t i = 0; i < full_words; ++i) {
+        if (mask[i] != ~uint64_t{0}) return true;
     }
-    if (counts.Empty()) {
-        return {};
+    const idx_t rem = count & 63;
+    if (rem != 0) {
+        const uint64_t tail_mask = (uint64_t{1} << rem) - 1;
+        if ((mask[full_words] & tail_mask) != tail_mask) return true;
     }
-    const auto values = counts.Sorted();
-    const size_t n = values.size();
-    const size_t classes = static_cast<size_t>(breaks);
-    if (n <= classes) {
-        std::vector<double> result;
-        result.reserve(n);
-        for (const auto &value : values) {
-            result.push_back(value.first);
-        }
-        return result;
-    }
-    const Prefixes prefix(values);
-    const long double infinity = std::numeric_limits<long double>::infinity();
-    std::vector<long double> previous(n + 1, infinity);
-    std::vector<long double> current(n + 1, infinity);
-    for (size_t i = 1; i <= n; ++i) {
-        previous[i] = prefix.Variance(0, i);
-    }
-    std::vector<std::vector<size_t>> splits(classes + 1, std::vector<size_t>(n + 1, 0));
-    for (size_t c = 2; c <= classes; ++c) {
-        std::fill(current.begin(), current.end(), infinity);
-        ComputeRow(c, c, n, c - 1, n - 1, previous, current, splits[c], prefix);
-        previous.swap(current);
-    }
-    std::vector<double> result(classes);
-    size_t end = n;
-    for (size_t c = classes; c > 1; --c) {
-        const size_t split = splits[c][end];
-        if (split >= end || split < c - 1) {
-            throw std::runtime_error("failed to reconstruct Jenks classes");
-        }
-        result[c - 1] = values[invert ? split : end - 1].first;
-        end = split;
-    }
-    result[0] = values[invert ? 0 : end - 1].first;
-    return result;
-}
-
-bool Valid(uint64_t *mask, idx_t row) {
-    return !mask || (mask[row / 64] & (uint64_t(1) << (row % 64))) != 0;
+    return false;
 }
 
 void WriteList(duckdb_vector output, idx_t row, const std::vector<double> &values) {
@@ -276,14 +98,38 @@ void Scalar(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector ou
             if (k[row] < 1) {
                 throw std::invalid_argument("Jenks breaks must be greater than or equal to 1");
             }
-            Counts counts;
             const auto &entry = entries[row];
-            for (idx_t i = entry.offset; i < entry.offset + entry.length; ++i) {
-                if (Valid(child_validity, i)) {
-                    counts.Add(data[i]);
+            const bool lower = has_invert && invert[row];
+            if (entry.length <= jenks::DIRECT_SORT_THRESHOLD) {
+                std::vector<uint64_t> keys;
+                const idx_t end = entry.offset + entry.length;
+                if (!child_validity) {
+                    keys.resize(entry.length);
+                    uint64_t *dst = keys.data();
+                    for (idx_t i = 0; i < entry.length; ++i) {
+                        dst[i] = jenks::Key(data[entry.offset + i]);
+                    }
+                } else {
+                    keys.reserve(entry.length);
+                    for (idx_t i = entry.offset; i < end; ++i) {
+                        if (Valid(child_validity, i)) keys.push_back(jenks::Key(data[i]));
+                    }
                 }
+                WriteList(output, row, Breaks(jenks::SortedKeys(keys), k[row], lower));
+            } else {
+                Counts counts(std::min<size_t>(entry.length, 4096));
+                const idx_t end = entry.offset + entry.length;
+                if (!child_validity) {
+                    for (idx_t i = entry.offset; i < end; ++i) {
+                        if (!counts.AddNoGrow(data[i])) counts.Add(data[i]);
+                    }
+                } else {
+                    for (idx_t i = entry.offset; i < end; ++i) {
+                        if (Valid(child_validity, i) && !counts.AddNoGrow(data[i])) counts.Add(data[i]);
+                    }
+                }
+                WriteList(output, row, Breaks(counts.Sorted(), k[row], lower));
             }
-            WriteList(output, row, Breaks(counts, k[row], has_invert && invert[row]));
         }
     } catch (const std::exception &error) {
         duckdb_scalar_function_set_error(info, error.what());
@@ -293,11 +139,20 @@ void Scalar(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector ou
 }
 
 struct AggregateState {
-    Counts counts;
+    std::shared_ptr<Counts> counts;
     int32_t classes = 0;
     bool invert = false;
     bool configured = false;
     bool null_parameters = false;
+
+    Counts &MutableCounts() {
+        if (!counts) {
+            counts = std::make_shared<Counts>();
+        } else if (counts.use_count() > 1) {
+            counts = std::make_shared<Counts>(*counts);
+        }
+        return *counts;
+    }
 
     void Configure(int32_t requested_classes, bool requested_invert) {
         if (requested_classes < 1) {
@@ -361,6 +216,39 @@ void Update(duckdb_function_info info, duckdb_data_chunk input, duckdb_aggregate
         auto k = static_cast<const int32_t *>(duckdb_vector_get_data(classes));
         auto invert = has_invert ? static_cast<const bool *>(duckdb_vector_get_data(inverted)) : nullptr;
         const idx_t rows = duckdb_data_chunk_get_size(input);
+        if (rows == 0) return;
+        // Fast path for ungrouped aggregates and uniform-group chunks with valid parameters.
+        if (!HasAnyNull(class_validity, rows) && (!has_invert || !HasAnyNull(invert_validity, rows))) {
+            const auto first_slot = states[0];
+            const int32_t k0 = k[0];
+            const bool inv0 = has_invert && invert[0];
+            bool uniform = true;
+            for (idx_t row = 1; row < rows; ++row) {
+                if (states[row] != first_slot || k[row] != k0 || (has_invert && invert[row] != inv0)) {
+                    uniform = false;
+                    break;
+                }
+            }
+            if (uniform) {
+                auto &state = GetState(first_slot);
+                state.Configure(k0, inv0);
+                if (!HasAnyNull(value_validity, rows)) {
+                    auto &counts = state.MutableCounts();
+                    for (idx_t row = 0; row < rows; ++row) {
+                        if (!counts.AddNoGrow(value[row])) counts.Add(value[row]);
+                    }
+                } else {
+                    Counts *counts = nullptr;
+                    for (idx_t row = 0; row < rows; ++row) {
+                        if (Valid(value_validity, row)) {
+                            if (!counts) counts = &state.MutableCounts();
+                            if (!counts->AddNoGrow(value[row])) counts->Add(value[row]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for (idx_t row = 0; row < rows; ++row) {
             auto &state = GetState(states[row]);
             // A NULL parameter poisons this group's final result. Non-NULL
@@ -371,7 +259,8 @@ void Update(duckdb_function_info info, duckdb_data_chunk input, duckdb_aggregate
             }
             state.Configure(k[row], has_invert && invert[row]);
             if (Valid(value_validity, row)) {
-                state.counts.Add(value[row]);
+                auto &counts = state.MutableCounts();
+                if (!counts.AddNoGrow(value[row])) counts.Add(value[row]);
             }
         }
     } catch (const std::exception &error) {
@@ -394,7 +283,13 @@ void Combine(duckdb_function_info info, duckdb_aggregate_state *source, duckdb_a
                 to.Configure(from.classes, from.invert);
             }
             to.null_parameters = to.null_parameters || from.null_parameters;
-            to.counts.Merge(from.counts);
+            if (from.counts && !from.counts->Empty()) {
+                if (!to.counts || to.counts->Empty()) {
+                    to.counts = from.counts;
+                } else {
+                    to.MutableCounts().Merge(*from.counts);
+                }
+            }
         }
     } catch (const std::exception &error) {
         duckdb_aggregate_function_set_error(info, error.what());
@@ -409,9 +304,9 @@ void Finalize(duckdb_function_info info, duckdb_aggregate_state *source, duckdb_
         for (idx_t i = 0; i < count; ++i) {
             const auto &state = GetState(source[i]);
             WriteList(output, offset + i,
-                      !state.configured || state.null_parameters
+                      !state.configured || state.null_parameters || !state.counts || state.counts->Empty()
                           ? std::vector<double>()
-                          : Breaks(state.counts, state.classes, state.invert));
+                          : Breaks(state.counts->Sorted(), state.classes, state.invert));
         }
     } catch (const std::exception &error) {
         duckdb_aggregate_function_set_error(info, error.what());
