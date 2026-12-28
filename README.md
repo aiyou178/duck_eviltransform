@@ -48,15 +48,33 @@ SELECT ST_AsText(ST_EvilTransform(ST_Point(120, 30), 'WGS84', 'GCJ02'));
 Replace the load path with the absolute path to your build (required by the hardened
 macOS 2.0 CLI). The binary is named `eviltransform.duckdb_extension`. This local build is unsigned;
 Python clients can use `duckdb.connect(config={'allow_unsigned_extensions': True})`.
-The extension is not published in the community repository, so `INSTALL eviltransform FROM community`
-is not an installation method for this project yet.
+Once published in DuckDB Community Extensions, install with:
+
+```sql
+INSTALL spatial;
+LOAD spatial;
+INSTALL eviltransform FROM community;
+LOAD eviltransform;
+```
 
 The stable C extension ABI is targeted at `v1.2.0`; SQL compatibility is tested with
-DuckDB `v1.4.0` and `v2.0.0` by CI. Platform binaries still need to match the host.
+DuckDB `v1.4.0`, `v2.0.0`, and `v2.0.1` across `linux_amd64`, `linux_arm64`, `osx_amd64`,
+`osx_arm64`, `windows_amd64`, and `windows_arm64` (skipping `v1.4.0` on `windows_arm64` where
+official `spatial` is unavailable), plus `wasm_eh` (`2.0.0` and `2.0.1`) and `wasm_threads`
+(`2.0.1`, where official `spatial` enables shared memory) in Chromium. Platform binaries still need to match the host.
 For a non-default ABI/platform, pass the exact value of `PRAGMA platform`:
 
 ```bash
 DUCKDB_PLATFORM=linux_amd64 make configure release
+```
+
+To build DuckDB-Wasm modules with Emscripten `6.0.9` activated and verify them in Chromium:
+
+```bash
+make wasm_eh wasm_threads
+npm ci --prefix test/wasm
+CHROME_PATH="/path/to/chrome" node test/wasm/test.mjs wasm_eh
+CHROME_PATH="/path/to/chrome" node test/wasm/test.mjs wasm_threads
 ```
 
 Loading registers the native functions and creates/replaces the `ST_EvilTransform`

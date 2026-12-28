@@ -8,3 +8,4 @@ __pycache__/
 *.duckdb
 *.duckdb.wal
 .DS_Store
+/test/wasm/node_modules/

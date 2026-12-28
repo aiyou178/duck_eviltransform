@@ -7,15 +7,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  integration:
-    name: DuckDB ${{ matrix.duckdb }} / ${{ matrix.os }}
-    timeout-minutes: 20
+  native:
+    name: Native / ${{ matrix.platform }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
-        duckdb: [v1.4.0, v2.0.0]
+        include:
+          - { os: ubuntu-24.04, platform: linux_amd64, arch: x64, versions: 'v1.4.0 v2.0.0 v2.0.1' }
+          - { os: ubuntu-24.04-arm, platform: linux_arm64, arch: arm64, versions: 'v1.4.0 v2.0.0 v2.0.1' }
+          - { os: macos-15, platform: osx_arm64, arch: arm64, versions: 'v1.4.0 v2.0.0 v2.0.1' }
+          - { os: macos-15-intel, platform: osx_amd64, arch: x64, versions: 'v1.4.0 v2.0.0 v2.0.1' }
+          - { os: windows-latest, platform: windows_amd64, arch: x64, cmake_arch: x64, versions: 'v1.4.0 v2.0.0 v2.0.1' }
+          - { os: windows-11-arm, platform: windows_arm64, arch: arm64, cmake_arch: ARM64, versions: 'v2.0.0 v2.0.1' }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -27,27 +36,92 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Download official DuckDB CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/fetch_duckdb.py '${{ matrix.duckdb }}' .deps/duckdb
-      - name: Build
+          architecture: ${{ matrix.arch }}
+      - name: Build and run core unit tests
         run: |
-          cli=.deps/duckdb/duckdb
-          if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
-          platform=$("$cli" -csv -noheader :memory: 'PRAGMA platform;' | tr -d '\r')
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM="$platform" -DEVILTRANSFORM_BUILD_TESTS=ON
+          cmake_args=(-S . -B build/release -DCMAKE_BUILD_TYPE=Release -DDUCKDB_PLATFORM='${{ matrix.platform }}' -DEVILTRANSFORM_BUILD_TESTS=ON)
+          if [[ -n '${{ matrix.cmake_arch }}' ]]; then
+            cmake_args+=(-A '${{ matrix.cmake_arch }}')
+          fi
+          cmake "${cmake_args[@]}"
           cmake --build build/release --config Release --parallel
           ctest --test-dir build/release -C Release --output-on-failure
-      - name: Integration tests
+      - name: Integration tests across DuckDB releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cli=.deps/duckdb/duckdb
-          if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
-          python test/integration.py --duckdb "$cli" --extension build/release/eviltransform.duckdb_extension
+          for ver in ${{ matrix.versions }}; do
+            echo "::group::DuckDB $ver (${{ matrix.platform }})"
+            python scripts/fetch_duckdb.py "$ver" ".deps/duckdb-$ver"
+            cli=".deps/duckdb-$ver/duckdb"
+            if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
+            actual_platform=$("$cli" -csv -noheader :memory: 'PRAGMA platform;' | tr -d '\r')
+            if [[ "$actual_platform" != '${{ matrix.platform }}' ]]; then
+              echo "Expected platform ${{ matrix.platform }}, got $actual_platform" >&2
+              exit 1
+            fi
+            python test/integration.py --duckdb "$cli" --extension build/release/eviltransform.duckdb_extension
+            echo "::endgroup::"
+          done
+      - name: Verify osx_amd64 cross-compile from ARM64 macOS
+        if: matrix.platform == 'osx_arm64'
+        run: |
+          cmake -S . -B build/osx_amd64_cross -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DDUCKDB_PLATFORM=osx_amd64
+          cmake --build build/osx_amd64_cross --parallel
+          archs=$(lipo -archs build/osx_amd64_cross/libeviltransform.dylib)
+          test "$archs" = "x86_64"
       - uses: actions/upload-artifact@v4
         with:
-          name: eviltransform-${{ matrix.os }}-${{ matrix.duckdb }}
+          name: eviltransform-${{ matrix.platform }}
           path: build/release/eviltransform.duckdb_extension
+
+  wasm:
+    name: Wasm / ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: wasm_eh, versions: '2.0.0 2.0.1' }
+          - { platform: wasm_threads, versions: '2.0.1' }
+    env:
+      DUCKDB_PLATFORM: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984
+        with:
+          version: '6.0.9'
+      - name: Build Wasm extension via community Make protocol
+        run: |
+          make configure_ci
+          make "$DUCKDB_PLATFORM"
+      - name: Install browser test runner
+        run: npm ci --prefix test/wasm
+      - name: Browser tests on DuckDB-Wasm
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          for ver in ${{ matrix.versions }}; do
+            echo "::group::DuckDB-Wasm $ver ($DUCKDB_PLATFORM)"
+            DUCKDB_VERSION="$ver" node test/wasm/test.mjs "$DUCKDB_PLATFORM"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eviltransform-${{ matrix.platform }}
+          path: build/${{ matrix.platform }}/extension/eviltransform/eviltransform.duckdb_extension.wasm
 
   community-protocol:
     name: Community build and SQLLogicTest
@@ -64,7 +138,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Configure community build
-        run: make configure_ci DUCKDB_TEST_VERSION=2.0.0
+        run: make configure_ci DUCKDB_TEST_VERSION=2.0.1
       - name: Build community artifact
         run: make release
       - name: Test through community loader

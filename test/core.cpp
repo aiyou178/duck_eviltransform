@@ -2,7 +2,9 @@
 #include "coord.hpp"
 #include "wkb.hpp"
 
+#include <iomanip>
 #include <random>
+#include <sstream>
 
 using namespace eviltransform::jenks;
 
@@ -128,6 +130,62 @@ int main() {
     check_pair(126.9780, 37.5665, 114.1589, 22.2819);
     check_pair(std::numeric_limits<double>::quiet_NaN(), 30.0, 116.404, 39.915);
     check_pair(120.0, std::numeric_limits<double>::quiet_NaN(), 121.5654, 25.033);
+
+    // Check SinCosPiX2 across all 16 quadrant combinations and large arguments.
+    {
+        const double samples[] = {
+            0.07, 0.41, 0.9503333333333334, 1.43,
+            -0.07, -0.41, -0.95, -1.43,
+            39.915 * X_PI_OVER_PI, 116.404 * X_PI_OVER_PI,
+            39.91533699351021 * X_PI_OVER_PI, 116.40386949371029 * X_PI_OVER_PI,
+        };
+        for (double a : samples) {
+            for (double b : samples) {
+                const auto [sv, cv] = SinCosPiX2(F64x2::New(a, b));
+                const double got_s[2] = {sv.Lo(), sv.Hi()};
+                const double got_c[2] = {cv.Lo(), cv.Hi()};
+                const double ts[2] = {a, b};
+                for (int lane = 0; lane < 2; ++lane) {
+                    const double es = std::sin(ts[lane] * PI);
+                    const double ec = std::cos(ts[lane] * PI);
+                    if (std::abs(got_s[lane] - es) > 1e-11 || std::abs(got_c[lane] - ec) > 1e-11) {
+                        std::ostringstream os;
+                        os << std::setprecision(17) << "SinCosPiX2 mismatch lane=" << lane
+                           << " a=" << a << " b=" << b << " got=(" << got_s[lane] << ", " << got_c[lane]
+                           << ") want=(" << es << ", " << ec << ")";
+                        throw std::runtime_error(os.str());
+                    }
+                }
+            }
+        }
+    }
+
+    // Check all six custom transforms against golden Beijing fixtures (single and paired paths).
+    {
+        struct Case {
+            TransformKind kind;
+            double x, y, ex, ey, tol;
+        };
+        const Case cases[] = {
+            {TransformKind::Wgs2Gcj, 116.404, 39.915, 116.41024449916938, 39.91640428150164, 1e-6},
+            {TransformKind::Gcj2Wgs, 116.41024449916938, 39.91640428150164, 116.404, 39.915, 3e-5},
+            {TransformKind::Gcj2Bd, 116.404, 39.915, 116.41036949371029, 39.92133699351021, 1e-6},
+            {TransformKind::Bd2Gcj, 116.41036949371029, 39.92133699351021, 116.404, 39.915, 1e-6},
+            {TransformKind::Wgs2Bd, 116.404, 39.915, 116.41662724378733, 39.922699552216216, 3e-5},
+            {TransformKind::Bd2Wgs, 116.41662724378733, 39.922699552216216, 116.404, 39.915, 3e-5},
+        };
+        for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+            const auto &c = cases[idx];
+            double x = c.x, y = c.y;
+            ApplyInsideKind(x, y, c.kind);
+            if (std::abs(x - c.ex) > c.tol || std::abs(y - c.ey) > c.tol) {
+                std::ostringstream os;
+                os << std::setprecision(17) << "Transform golden mismatch case=" << idx
+                   << " got=(" << x << ", " << y << ") want=(" << c.ex << ", " << c.ey << ")";
+                throw std::runtime_error(os.str());
+            }
+        }
+    }
 
     // Check Counts (AddNoGrow, Grow, Merge, -0.0) and single-pass RadixSort across sizes.
     {

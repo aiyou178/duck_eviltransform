@@ -47,11 +47,30 @@ SELECT ST_AsText(ST_EvilTransform(ST_Point(120,30), 'WGS84', 'GCJ02'));
 将加载路径替换为构建产物的绝对路径（macOS 2.0 CLI 的 hardened 配置有此要求）。
 本地二进制未签名，需要 `-unsigned`；Python 可配置
 `duckdb.connect(config={'allow_unsigned_extensions': True})`。
-尚未发布到 DuckDB community 仓库，不能直接 `INSTALL eviltransform FROM community`。
+通过 DuckDB Community Extensions 安装：
 
-使用稳定 C 扩展 ABI `v1.2.0`，CI 配置检查 DuckDB `v1.4.0` 和 `v2.0.0`。
+```sql
+INSTALL spatial;
+LOAD spatial;
+INSTALL eviltransform FROM community;
+LOAD eviltransform;
+```
+
+使用稳定 C 扩展 ABI `v1.2.0`，CI 在 `linux_amd64`、`linux_arm64`、`osx_amd64`、`osx_arm64`、
+`windows_amd64` 和 `windows_arm64` 上验证 DuckDB `v1.4.0`、`v2.0.0` 和 `v2.0.1`（`windows_arm64`
+因官方 `spatial` 未提供 `v1.4.0` 而验证 `v2.0.0` 与 `v2.0.1`），并在 Chromium 中测试 DuckDB-Wasm
+的 `wasm_eh`（`2.0.0` 与 `2.0.1`）以及 `wasm_threads`（`2.0.1`，官方 `spatial` 自该版本启用共享内存）。
 不同平台仍需分别编译；必要时将 `PRAGMA platform` 的结果传入
 `DUCKDB_PLATFORM=linux_amd64 make configure release`。
+
+启用 Emscripten `6.0.9` 后可构建并在 Chromium 中验证 WebAssembly 模块：
+
+```bash
+make wasm_eh wasm_threads
+npm ci --prefix test/wasm
+CHROME_PATH="/path/to/chrome" node test/wasm/test.mjs wasm_eh
+CHROME_PATH="/path/to/chrome" node test/wasm/test.mjs wasm_threads
+```
 
 先加载 `spatial`，再加载 `eviltransform`。加载过程注册原生函数，并在数据库
 `main` schema 中创建／替换 `ST_EvilTransform` 宏，因此初始化需要数据库可写。

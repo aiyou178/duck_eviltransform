@@ -118,7 +118,7 @@ struct F64x2 {
         const uint64x2_t two = vdupq_n_u64(2);
         const uint64x2_t swap_mask = vtstq_u64(bits, one);
         const uint64x2_t sin_sign = vshlq_n_u64(vandq_u64(bits, two), 62);
-        const uint64x2_t cos_sign = vshlq_n_u64(vandq_u64(vaddq_u64(bits, one), two), 62);
+        const uint64x2_t cos_sign = veorq_u64(sin_sign, vshlq_n_u64(bits, 63));
         const float64x2_t s_sel = vbslq_f64(swap_mask, c.v, s.v);
         const float64x2_t c_sel = vbslq_f64(swap_mask, s.v, c.v);
         const float64x2_t sin_out = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(s_sel), sin_sign));
