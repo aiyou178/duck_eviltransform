@@ -104,20 +104,20 @@ void Scalar(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector ou
                 std::vector<uint64_t> keys;
                 const idx_t end = entry.offset + entry.length;
                 if (!child_validity) {
-                    keys.resize(entry.length);
+                    keys.resize(static_cast<size_t>(entry.length));
                     uint64_t *dst = keys.data();
                     for (idx_t i = 0; i < entry.length; ++i) {
                         dst[i] = jenks::Key(data[entry.offset + i]);
                     }
                 } else {
-                    keys.reserve(entry.length);
+                    keys.reserve(static_cast<size_t>(entry.length));
                     for (idx_t i = entry.offset; i < end; ++i) {
                         if (Valid(child_validity, i)) keys.push_back(jenks::Key(data[i]));
                     }
                 }
                 WriteList(output, row, Breaks(jenks::SortedKeys(keys), k[row], lower));
             } else {
-                Counts counts(std::min<size_t>(entry.length, 4096));
+                Counts counts(static_cast<size_t>(std::min<idx_t>(entry.length, 4096)));
                 const idx_t end = entry.offset + entry.length;
                 if (!child_validity) {
                     for (idx_t i = entry.offset; i < end; ++i) {

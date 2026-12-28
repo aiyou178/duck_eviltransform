@@ -1,0 +1,11 @@
+{
+  "name": "duck-eviltransform-wasm-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@duckdb/duckdb-wasm": "1.33.1-dev128.0",
+    "duckdb-wasm-2-0-0": "npm:@duckdb/duckdb-wasm@1.33.1-dev119.0",
+    "esbuild": "0.25.12",
+    "playwright-core": "1.58.2"
+  }
+}
