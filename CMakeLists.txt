@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(duck_eviltransform VERSION 0.2.0 LANGUAGES CXX)
+project(duck_eviltransform VERSION 0.2.1 LANGUAGES CXX)
 
 option(DUCKDB_WASM_EXTENSION "Build static archive for DuckDB-Wasm" OFF)
 

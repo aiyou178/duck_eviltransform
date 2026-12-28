@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-当前版本 **0.2.0**。[构建与测试](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml)。
+当前版本 **0.2.1**。[构建与测试](https://github.com/aiyou178/duck_eviltransform/actions/workflows/ci.yml)。
 
 将 [pg_eviltransform](https://github.com/aiyou178/pg_eviltransform) `0.1.0`
 （`3fbab27c554f027b8eac462bc392169f1928802e`）迁移为 DuckDB 原生扩展，支持
